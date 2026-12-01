@@ -101,7 +101,13 @@ if (CLIENT_KEYS.size > 0) {
   console.log(`[compiler] ${CLIENT_KEYS.size} client key(s) loaded: ${[...CLIENT_KEYS.keys()].map((name) => `${name} (${CLIENT_LIMITS.get(name)}/min)`).join(", ")}`);
 }
 
-const clientLimit = (name) => CLIENT_LIMITS.get(name) ?? DEFAULT_CLIENT_LIMIT_PER_MINUTE;
+/**
+ * Keys issued in TeXeR's admin panel. The API keeps only each key's sha256 and pushes the list here (PUT /internal/clients, with the internal token) when it changes and every minute, so a key issued or revoked there works or stops within the minute, with no restart. Keys in COMPILER_CLIENT_KEYS keep working beside them.
+ */
+let issuedClients = []; // [{ name, hash: Buffer(32), limit }]
+const ISSUED_LIMITS = new Map(); // name -> compiles a minute
+
+const clientLimit = (name) => CLIENT_LIMITS.get(name) ?? ISSUED_LIMITS.get(name) ?? DEFAULT_CLIENT_LIMIT_PER_MINUTE;
 const clientBuckets = new Map(); // name -> { count, windowStart }
 
 /**
@@ -114,9 +120,14 @@ const clientBuckets = new Map(); // name -> { count, windowStart }
  * clients the linear scan costs nothing.
  */
 function identifyClient(presented) {
-  if (!presented || CLIENT_KEYS.size === 0) return null;
+  if (!presented || (CLIENT_KEYS.size === 0 && issuedClients.length === 0)) return null;
   const presentedBuf = Buffer.from(String(presented));
   let matched = null;
+  // Issued keys are compared by their hashes, every one of them, for the same reason.
+  const presentedHash = crypto.createHash("sha256").update(presentedBuf).digest();
+  for (const client of issuedClients) {
+    if (crypto.timingSafeEqual(client.hash, presentedHash)) matched = client.name;
+  }
   for (const [name, key] of CLIENT_KEYS) {
     const keyBuf = Buffer.from(key);
     const same =
@@ -140,6 +151,53 @@ function consumeClientBudget(name) {
   if (bucket.count >= clientLimit(name)) return false;
   bucket.count++;
   return true;
+}
+
+// ── What is compiling now, and what has finished ─────────────
+// Every compile is tracked from the moment it is queued: who asked for it, the engine, and, for TeXeR's own, the account and project. The admin panel shows the live list (GET /internal/jobs); the API collects finished ones in order (GET /internal/records?after=<seq>) and keeps them. Only these facts: never a document.
+const liveJobs = new Map(); // id -> { id, client, source, engine, userId, projectUid, files, queuedAt, startedAt }
+const RECORDS_MAX = 5000;
+const finishedRecords = []; // oldest first, each with a rising seq
+let recordSeq = 0;
+
+function trackQueued(job) {
+  liveJobs.set(job.id, { ...job, queuedAt: Date.now(), startedAt: null });
+}
+function trackStarted(id) {
+  const job = liveJobs.get(id);
+  if (job) job.startedAt = Date.now();
+}
+function trackFinished(id, outcome) {
+  const job = liveJobs.get(id);
+  if (!job) return;
+  liveJobs.delete(id);
+  const finishedAt = Date.now();
+  const startedAt = job.startedAt ?? finishedAt;
+  finishedRecords.push({
+    seq: ++recordSeq,
+    jobId: job.id,
+    client: job.client,
+    source: job.source,
+    engine: job.engine,
+    userId: job.userId,
+    projectUid: job.projectUid,
+    files: job.files,
+    outcome,
+    queuedMs: startedAt - job.queuedAt,
+    durationMs: finishedAt - startedAt,
+    startedAt: new Date(startedAt).toISOString(),
+    finishedAt: new Date(finishedAt).toISOString(),
+  });
+  if (finishedRecords.length > RECORDS_MAX) finishedRecords.splice(0, finishedRecords.length - RECORDS_MAX);
+}
+
+/** True when the request carries the internal token. */
+function fromApi(req) {
+  const token = String(req.headers["x-internal-token"] || "");
+  if (!INTERNAL_SECRET || !token) return false;
+  const a = Buffer.from(INTERNAL_SECRET);
+  const b = Buffer.from(token);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 // Job Queue State
@@ -266,6 +324,50 @@ app.get("/metrics", (req, res) => {
 });
 
 // ── Health check ──────────────────────────────────────────────
+// ── For TeXeR's API only (the internal token) ────────────────
+app.get("/internal/jobs", (req, res) => {
+  if (!fromApi(req)) return res.status(404).end();
+  const now = Date.now();
+  const jobs = [...liveJobs.values()].map((j) => ({
+    id: j.id,
+    client: j.client,
+    source: j.source,
+    engine: j.engine,
+    userId: j.userId,
+    projectUid: j.projectUid,
+    files: j.files,
+    state: j.startedAt ? "running" : "queued",
+    queuedAt: new Date(j.queuedAt).toISOString(),
+    startedAt: j.startedAt ? new Date(j.startedAt).toISOString() : null,
+    elapsedMs: now - (j.startedAt ?? j.queuedAt),
+  }));
+  res.json({ engines: getAvailableEngines(), active: activeJobs, queued: jobQueue.length, capacity: MAX_CONCURRENT, queueLimit: MAX_QUEUE_SIZE, jobs, clients: [...new Set([...CLIENT_KEYS.keys(), ...issuedClients.map((c) => c.name)])] });
+});
+
+app.get("/internal/records", (req, res) => {
+  if (!fromApi(req)) return res.status(404).end();
+  const after = Number(req.query.after) || 0;
+  // A restarted compiler counts from 1 again: an API asking from further on gets everything there is, and the seq it should ask from next.
+  const from = after > recordSeq ? 0 : after;
+  const records = finishedRecords.filter((r) => r.seq > from).slice(0, 1000);
+  res.json({ records, last: records.length ? records[records.length - 1].seq : from, restarted: after > recordSeq });
+});
+
+app.put("/internal/clients", (req, res) => {
+  if (!fromApi(req)) return res.status(404).end();
+  const list = Array.isArray(req.body?.clients) ? req.body.clients : [];
+  const next = [];
+  ISSUED_LIMITS.clear();
+  for (const c of list) {
+    if (!c || typeof c.name !== "string" || !/^[0-9a-f]{64}$/.test(String(c.keyHash))) continue;
+    const limit = Number.isInteger(c.rateLimit) && c.rateLimit >= 1 && c.rateLimit <= 10000 ? c.rateLimit : DEFAULT_CLIENT_LIMIT_PER_MINUTE;
+    next.push({ name: c.name, hash: Buffer.from(c.keyHash, "hex"), limit });
+    ISSUED_LIMITS.set(c.name, limit);
+  }
+  issuedClients = next;
+  res.json({ clients: next.length });
+});
+
 app.get("/health", (_req, res) => {
   // active, queued, and capacity say how busy this instance is: when queued stays above zero, it is time for a second one.
   res.json({ status: "ok", engines: getAvailableEngines(), active: activeJobs, queued: jobQueue.length, capacity: MAX_CONCURRENT, queueLimit: MAX_QUEUE_SIZE });
@@ -367,6 +469,13 @@ app.post("/compile", async (req, res) => {
   // not an error, it just means the request is treated as anonymous and gets
   // the anonymous limit, so a typo cannot be told apart from having no key.
   const clientName = identifyClient(req.headers["x-compiler-key"]);
+  // Who this compile is for, for the admin panel: TeXeR's own (and which part, account, and project), a named client, or anonymous.
+  const who = {
+    client: clientName ?? (isTrustedInternal ? "texer" : "anonymous"),
+    source: isTrustedInternal ? source || "editor" : clientName ? "api" : null,
+    userId: isTrustedInternal && /^\d+$/.test(String(req.headers["x-texer-user"] || "")) ? Number(req.headers["x-texer-user"]) : null,
+    projectUid: isTrustedInternal && req.headers["x-texer-project"] ? String(req.headers["x-texer-project"]).slice(0, 64) : null,
+  };
   // Say which client the key was recognized as, so a client can tell a wrong key (no header, the anonymous limit) from its own budget running out.
   if (clientName) res.setHeader("X-Compiler-Client", clientName);
   else if (req.headers["x-compiler-key"]) res.setHeader("X-Compiler-Client", "unrecognized");
@@ -468,8 +577,11 @@ app.post("/compile", async (req, res) => {
   }
 
   // 3. Queue & Execution
+  const trackId = uuidv4();
+  trackQueued({ id: trackId, ...who, engine, files: files.length });
   try {
     const result = await enqueueJob(async () => {
+      trackStarted(trackId);
       const startTime = Date.now();
       const jobId = uuidv4();
       const workDir = path.join(os.tmpdir(), "texer-jobs", jobId);
@@ -736,8 +848,10 @@ app.post("/compile", async (req, res) => {
     // A refused job answers once, here: replying from inside the queued job
     // and again below threw ERR_HTTP_HEADERS_SENT and took the process down.
     if (result && result.refused) {
+      trackFinished(trackId, "refused");
       return res.status(result.refused).json(result.body);
     }
+    trackFinished(trackId, result.success ? "success" : result.duration >= COMPILE_BUDGET_MS - 3000 ? "timeout" : "failure");
 
     // Store in cache for TikZ preview (render once)
     if (isTikzPreview && cacheKey) {
@@ -746,6 +860,7 @@ app.post("/compile", async (req, res) => {
 
     res.json(result);
   } catch (err) {
+    trackFinished(trackId, err.message === "Server is too busy, please try again later." ? "rejected" : "error");
     if (err.message === "Server is too busy, please try again later.") {
       return res.status(503).json({ success: false, pdf: null, log: "", errors: [err.message], duration: 0 });
     }

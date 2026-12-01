@@ -104,18 +104,15 @@ Content-Type: application/json
 
 The answer is the response above. A recognized key also gets a response header `X-Compiler-Client: <name>`. A key that is not recognized gets `X-Compiler-Client: unrecognized` and is treated as no key at all: the anonymous limit of one compile a second per address. So a client that sees `429` without its own name in that header has a wrong or revoked key, not a spent budget.
 
-**Add a client:**
+**Add, rotate, or revoke a client: from TeXeR's admin panel** (Compiler → Clients, root administrator only). Issuing a key shows it once; TeXeR's API keeps only its sha256 and pushes the list of clients here (`PUT /internal/clients`, with the internal token) when it changes and every minute, so a new, rotated, or revoked key takes effect within seconds, with no restart. The panel also shows each client's compiles, last use, and average time. Give the project its key to send as `X-Compiler-Key`, and keep it on their server: it must never reach a browser.
 
-1. Generate its key: `node scripts/generate-client-key.mjs <name>` (lowercase letters, digits, `-` and `_`, up to 32 characters). It prints `name:key`. Nothing is written anywhere, so copy it before closing the terminal. Use a different key in each environment (development, production).
-2. Append the entry to `COMPILER_CLIENT_KEYS` on this service, comma-separated: `COMPILER_CLIENT_KEYS=axya:ck_…,other:ck_…`. To give a client more or fewer than the default 60 compiles a minute, add the limit as a third field: `axya:ck_…:120` (a whole number from 1 to 10000).
-3. Restart the compiler (in Railway, redeploy the service) so it loads the keys. Its log lists each client with its limit.
-4. Give the key to the project, which sends it as `X-Compiler-Key`. Keep it on their server: it must never reach a browser.
+**Or by hand, in the environment:** `node scripts/generate-client-key.mjs <name>` prints `name:key` (nothing is written anywhere); append it to `COMPILER_CLIENT_KEYS`, comma-separated, optionally with a third field for the limit (`axya:ck_…:120`, 1 to 10000), and restart. Revoke by deleting the entry and restarting. Keys here keep working beside the panel's, for a compiler running without TeXeR's API.
 
-**Revoke a client:** delete its entry from `COMPILER_CLIENT_KEYS` and restart. Its requests become anonymous at once. To rotate a key, generate a new one under the same name, replace the entry, restart, and give the project the new key.
+**What TeXeR sees.** Every compile is tracked from the moment it is queued: who asked (TeXeR's own compiles, which the API marks with the internal token and the account and project they are for; a named client; or anonymous), the engine, how long it waited and ran, and how it ended. Never a document. `GET /internal/jobs` lists what is queued and running now; `GET /internal/records?after=<seq>` hands finished compiles to the API, which keeps them for the panel's Compiler page. Both need the internal token and answer 404 without it.
 
 **Limits are per instance.** Budgets are counted in each instance's memory: they start again on a restart, and with two compiler replicas a client effectively gets twice its limit.
 
-**Current clients:** `axya` (Axya's backend). TeXeR's own API does not use a client key: it identifies itself with `COMPILER_INTERNAL_SECRET`.
+TeXeR's own API does not use a client key: it identifies itself with `COMPILER_INTERNAL_SECRET`. The clients and their keys are listed in the admin panel.
 
 ## 📦 Local Development
 
